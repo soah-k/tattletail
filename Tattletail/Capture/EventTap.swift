@@ -33,7 +33,16 @@ final class EventTap: @unchecked Sendable {
     /// Returns false if the tap could not be created (usually a missing
     /// Input Monitoring / Accessibility grant).
     func start() -> Bool {
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        // Retain a reference for the C tap callback's lifetime. The callback runs
+        // on the tap thread and recovers `self` UNRETAINED; holding this +1 until
+        // that thread's run loop ends guarantees the object outlives every
+        // callback (they're serialized on the tap thread), closing the teardown
+        // use-after-free window without ever blocking the main/panic thread. The
+        // retain is released exactly once: on the tapCreate-failure path here, or
+        // by the thread's `defer` after CFRunLoopRun() returns. (Teardown is
+        // driven by an explicit `stop()`, which CFRunLoopStops the thread.)
+        let retained = Unmanaged.passRetained(self)
+        let selfPtr = retained.toOpaque()
         guard let port = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -42,25 +51,29 @@ final class EventTap: @unchecked Sendable {
             callback: eventTapCallback,
             userInfo: selfPtr
         ) else {
+            retained.release()
             return false
         }
         lock.lock(); machPort = port; lock.unlock()
 
-        let thread = Thread { [weak self] in
-            guard let self else { return }
+        let thread = Thread {
+            // The +1 above keeps `self` alive for this whole closure; drop it only
+            // after the run loop returns, i.e. after the last possible callback.
+            defer { retained.release() }
+            let this = Unmanaged<EventTap>.fromOpaque(selfPtr).takeUnretainedValue()
             // If stop() invalidated the port in the window before this thread
             // ran, bail instead of installing a source for a dead port.
-            self.lock.lock()
-            let active = self.machPort != nil
-            self.lock.unlock()
+            this.lock.lock()
+            let active = this.machPort != nil
+            this.lock.unlock()
             guard active, let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else { return }
             let rl = CFRunLoopGetCurrent()
 
-            self.lock.lock()
-            guard self.machPort != nil else { self.lock.unlock(); return }
-            self.runLoopSource = source
-            self.runLoop = rl
-            self.lock.unlock()
+            this.lock.lock()
+            guard this.machPort != nil else { this.lock.unlock(); return }
+            this.runLoopSource = source
+            this.runLoop = rl
+            this.lock.unlock()
 
             CFRunLoopAddSource(rl, source, .commonModes)
             CGEvent.tapEnable(tap: port, enable: true)

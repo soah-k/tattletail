@@ -119,13 +119,18 @@ extension RecordedEvent {
         self.x = (try c.decodeIfPresent(Double.self, forKey: .x)).flatMap { $0.isFinite ? $0 : nil }
         self.y = (try c.decodeIfPresent(Double.self, forKey: .y)).flatMap { $0.isFinite ? $0 : nil }
         self.button = try c.decodeIfPresent(Int.self, forKey: .button)
-        self.clickCount = try c.decodeIfPresent(Int.self, forKey: .clickCount)
+        // Clamp to sane, non-negative click counts so a hostile/hand-edited value
+        // can't feed an absurd number into click-state.
+        self.clickCount = (try c.decodeIfPresent(Int.self, forKey: .clickCount)).map { min(max($0, 0), 1000) }
         self.scrollLineX = try c.decodeIfPresent(Double.self, forKey: .scrollLineX)
         self.scrollLineY = try c.decodeIfPresent(Double.self, forKey: .scrollLineY)
         self.scrollPixelX = try c.decodeIfPresent(Double.self, forKey: .scrollPixelX)
         self.scrollPixelY = try c.decodeIfPresent(Double.self, forKey: .scrollPixelY)
         self.scrollContinuous = try c.decodeIfPresent(Bool.self, forKey: .scrollContinuous)
-        self.keyCode = try c.decodeIfPresent(Int.self, forKey: .keyCode)
+        // A CGKeyCode is a UInt16; clamp to that range so a decoded out-of-range
+        // value (JSON ints aren't range-checked) can't later trap a UInt32()/
+        // UInt16() conversion in the editor or synthesizer.
+        self.keyCode = (try c.decodeIfPresent(Int.self, forKey: .keyCode)).map { min(max($0, 0), 0xFFFF) }
         self.flags = try c.decodeIfPresent(UInt64.self, forKey: .flags)
         self.isRepeat = try c.decodeIfPresent(Bool.self, forKey: .isRepeat)
         self.characters = try c.decodeIfPresent(String.self, forKey: .characters)

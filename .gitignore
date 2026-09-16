@@ -5,7 +5,7 @@
 xcuserdata/
 *.xcworkspace
 DerivedData/
-build/
+build*/
 *.xcarchive
 
 # Release artifacts

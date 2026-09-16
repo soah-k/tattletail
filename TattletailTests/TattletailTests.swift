@@ -288,6 +288,25 @@ final class TimelineEditingTests: XCTestCase {
         XCTAssertFalse(decoded.humanize)
     }
 
+    func testDecodeClampsOutOfRangeKeyCodeAndClickCount() throws {
+        // JSON integers are NOT range-checked on decode, so a hostile/hand-edited
+        // step must not survive with a value that later traps a UInt32()/UInt16()
+        // conversion (editor display, synthesizer) or an absurd click count.
+        let hi = "{\"id\":\"\(UUID().uuidString)\",\"kind\":\"keyDown\",\"offset\":0,\"delay\":0,\"keyCode\":99999999999,\"clickCount\":-5}"
+        let e = try JSONDecoder().decode(RecordedEvent.self, from: Data(hi.utf8))
+        XCTAssertEqual(e.keyCode, 0xFFFF)   // clamped into CGKeyCode (UInt16) range
+        XCTAssertEqual(e.clickCount, 0)     // clamped non-negative
+
+        let neg = "{\"id\":\"\(UUID().uuidString)\",\"kind\":\"keyDown\",\"offset\":0,\"delay\":0,\"keyCode\":-1}"
+        let e2 = try JSONDecoder().decode(RecordedEvent.self, from: Data(neg.utf8))
+        XCTAssertEqual(e2.keyCode, 0)       // the former UInt32(-1) trap value
+
+        // A valid key code is untouched.
+        let ok = "{\"id\":\"\(UUID().uuidString)\",\"kind\":\"keyDown\",\"offset\":0,\"delay\":0,\"keyCode\":6}"
+        let e3 = try JSONDecoder().decode(RecordedEvent.self, from: Data(ok.utf8))
+        XCTAssertEqual(e3.keyCode, 6)
+    }
+
     func testWindowAnchorRoundTripsAndPreservesAbsoluteFallback() throws {
         var e = RecordedEvent.mouseButton(down: true, x: 100, y: 200, button: 0,
                                           clickCount: 1, offset: 0, delay: 0.1)

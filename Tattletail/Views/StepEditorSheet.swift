@@ -475,7 +475,9 @@ struct KeyCaptureField: View {
         if f.contains(.maskAlternate) { parts.append("⌥") }
         if f.contains(.maskShift) { parts.append("⇧") }
         if f.contains(.maskCommand) { parts.append("⌘") }
-        parts.append(KeyCodeNames.name(for: UInt32(keyCode)))
+        // `UInt32(keyCode)` traps on a negative/huge value; use `exactly:` so an
+        // out-of-range code degrades to a readable "key N" instead of crashing.
+        parts.append(KeyCodeNames.name(for: UInt32(exactly: keyCode) ?? .max))
         return parts.joined()
     }
 

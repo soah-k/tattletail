@@ -31,7 +31,11 @@ struct PlaybackOptions: Codable, Sendable, Equatable {
     /// Tolerant decoding so older files (which lack the newer flags) still load.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.speed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? 1.0
+        // Guard against a non-finite speed (consistent with the other float
+        // fields): a NaN would survive `max(speed, 0.01)` and trap `UInt64()` on
+        // the playback thread.
+        let rawSpeed = try c.decodeIfPresent(Double.self, forKey: .speed) ?? 1.0
+        self.speed = rawSpeed.isFinite ? rawSpeed : 1.0
         self.repeatCount = max(1, try c.decodeIfPresent(Int.self, forKey: .repeatCount) ?? 1)
         self.loops = try c.decodeIfPresent(Bool.self, forKey: .loops) ?? false
         self.jumpInstantly = try c.decodeIfPresent(Bool.self, forKey: .jumpInstantly) ?? false

@@ -140,7 +140,9 @@ final class PlaybackEngine: ObservableObject {
         let events = recording.events
         let recordingID = recording.id
         let totalDuration = max(recording.duration, 0.001)
-        let speed = max(options.speed, 0.01)
+        // `max()` does NOT neutralize NaN (it returns its first arg), so guard
+        // finiteness before clamping — a NaN speed would otherwise trap UInt64().
+        let speed = options.speed.isFinite ? max(options.speed, 0.01) : 1.0
         let loops = options.loops
         let repeatCount = options.repeatCount
         #if !FREE_BUILD
