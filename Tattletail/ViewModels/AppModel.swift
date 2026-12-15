@@ -136,9 +136,19 @@ final class AppModel: ObservableObject {
             .store(in: &cancellables)
 
         // Count every completed play-through toward the recording's run counter.
-        playback.onPassCompleted = { [weak self] id in self?.notePassCompleted(id) }
+        playback.onPassesCompleted = { [weak self] id, count in self?.notePassesCompleted(id, count) }
         playback.onPlaybackEnded = { [weak self] in self?.handlePlaybackEnded() }
 
+        playback.isCapturing = { [weak self] in self?.isCapturing ?? false }
+
+        // The "display arrangement changed" warning reads the live layout.
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &cancellables)
+        // Delivered synchronously on main, so this finishes before the app exits.
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.prepareToQuit() } }.store(in: &cancellables)
+
+        _ = store.recoverAutosave()
         store.reconcileIndexIfNeeded()
         reloadLibrary()
         #if !FREE_BUILD
@@ -155,6 +165,23 @@ final class AppModel: ObservableObject {
     private func forwardEngineChange() {
         objectWillChange.send()
         DispatchQueue.main.async { self.refreshGlow() }
+    }
+
+    /// Recording, or about to be. Nothing may start a replay meanwhile.
+    var isCapturing: Bool { capture.isRecording || isArming }
+
+    /// Quit, log out or restart: keep the recording in progress, let a replay
+    /// release any key or button it is holding, and finish pending writes.
+    private func prepareToQuit() {
+        if capture.isRecording { finishRecording() }
+        playback.stop()
+        // Run the main loop rather than block it: the playback thread hops to
+        // main while winding down.
+        let deadline = Date().addingTimeInterval(1)
+        while playback.isBusy && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        store.flush()
     }
 
     // MARK: - Activity glow
@@ -284,8 +311,41 @@ final class AppModel: ObservableObject {
             self.armingTask = nil
             do {
                 try self.capture.startRecording(viaHotkey: viaHotkey)
+                self.startAutosaving()
             } catch {
+                // We may be hidden or in the background, where the alert can't be
+                // seen and it would look as though recording had started.
+                self.permissions.refresh()
                 self.lastError = error.localizedDescription
+                self.didHideForRecording = false
+                self.returnToFront()
+            }
+        }
+    }
+
+    /// Identifies the recording in progress, so a recovered copy can't duplicate it.
+    private var captureID = UUID()
+    private var autosaveTimer: Timer?
+
+    private func startAutosaving() {
+        captureID = UUID()
+        scheduleAutosave(id: captureID, name: Self.defaultName(for: Date()), after: 10)
+    }
+
+    /// One autosave at a time, spaced by how long the last one took, so a long
+    /// recording on a slow Mac spends at most ~5% of its time on this.
+    private func scheduleAutosave(id: UUID, name: String, after delay: TimeInterval) {
+        autosaveTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.capture.isRecording, self.captureID == id else { return }
+                let events = self.capture.eventsSoFar
+                guard !events.isEmpty else { return self.scheduleAutosave(id: id, name: name, after: delay) }
+                var recording = Recording(id: id, name: name, events: events)
+                recording.displaySignature = DisplayLayout.signature()
+                self.store.autosave(recording) { [weak self] elapsed in
+                    guard let self, self.capture.isRecording, self.captureID == id else { return }
+                    self.scheduleAutosave(id: id, name: name, after: min(max(10, elapsed * 20), 120))
+                }
             }
         }
     }
@@ -340,23 +400,29 @@ final class AppModel: ObservableObject {
     /// Stop recording and save the result as a new library entry.
     func finishRecording(strippingChordKeyCode: Int? = nil) {
         let events = capture.stopRecording(strippingChordKeyCode: strippingChordKeyCode)
+        autosaveTimer?.invalidate()
+        autosaveTimer = nil
         unhideIfNeeded()
         guard !events.isEmpty else {
+            store.clearAutosave()
             lastError = "Nothing to save — no activity was captured. (Actions inside Tattletail's own windows aren't recorded.)"
             return
         }
         let name = Self.defaultName(for: Date())
-        var recording = Recording(name: name, events: events)
+        var recording = Recording(id: captureID, name: name, events: events)
         // Remember the screen arrangement so replay can warn if it later changes.
         recording.displaySignature = DisplayLayout.signature()
+        // Show it before saving, so a failed save doesn't throw the capture away.
+        selectedRecordingID = recording.id
+        selectedRecording = recording
+        refreshTimelineItems()
         do {
-            try store.save(recording)
+            try store.save(recording)   // also removes its autosave
             reloadLibrary()
-            selectedRecordingID = recording.id
-            selectedRecording = recording
-            refreshTimelineItems()
         } catch {
-            lastError = error.localizedDescription
+            store.autosave(recording)   // best effort: picked up at the next launch
+            lastError = "This recording isn't saved yet: \(error.localizedDescription) "
+                + "Keep it open, fix the problem (for example, free up disk space), then make any edit to save it."
         }
     }
 
@@ -390,7 +456,12 @@ final class AppModel: ObservableObject {
             return
         }
         do {
-            selectedRecording = try store.load(id: id)
+            var recording = try store.load(id: id)
+            // The open recording's counters always include passes not yet on disk:
+            // saving an edit subtracts them again.
+            recording.runCount += pendingRunIncrements[id] ?? 0
+            recording.totalRuns += pendingTotalIncrements[id] ?? 0
+            selectedRecording = recording
         } catch {
             selectedRecording = nil
             lastError = error.localizedDescription
@@ -401,12 +472,17 @@ final class AppModel: ObservableObject {
     func rename(id: UUID, to newName: String) {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        // The open copy is the current one, and after a failed save the only one.
+        if selectedRecording?.id == id {
+            selectedRecording?.name = trimmed
+            saveSelectedRecording()
+            return
+        }
         do {
             var recording = try store.load(id: id)
             recording.name = trimmed
             try store.save(recording)
             reloadLibrary()
-            if selectedRecordingID == id { selectedRecording = recording }
         } catch {
             lastError = error.localizedDescription
         }
@@ -497,11 +573,19 @@ final class AppModel: ObservableObject {
         // than paying a full-recording decode on every edit.
         recording.runCount -= pendingRunIncrements[recording.id] ?? 0
         recording.totalRuns -= pendingTotalIncrements[recording.id] ?? 0
-        do {
-            try store.save(recording)
-            reloadLibrary()   // keep `selectedRecording` (with its live count) for display
-        } catch {
-            lastError = error.localizedDescription
+        saveInBackground(recording)
+        // Update the list in memory (with the live counts) instead of waiting for
+        // the write and reading it back.
+        var summary = recording.summary
+        summary.runCount = selectedRecording?.runCount ?? summary.runCount
+        summary.totalRuns = selectedRecording?.totalRuns ?? summary.totalRuns
+        summaries.removeAll { $0.id == summary.id }
+        summaries.insert(summary, at: 0)   // newest edit first, like listSummaries()
+    }
+
+    private func saveInBackground(_ recording: Recording) {
+        store.saveInBackground(recording) { [weak self] error in
+            self?.lastError = error.localizedDescription
         }
     }
 
@@ -525,11 +609,7 @@ final class AppModel: ObservableObject {
         // Write the on-disk counter baseline (see saveSelectedRecording).
         toSave.runCount -= pendingRunIncrements[recording.id] ?? 0
         toSave.totalRuns -= pendingTotalIncrements[recording.id] ?? 0
-        do {
-            try store.save(toSave, touch: false)
-        } catch {
-            lastError = error.localizedDescription
-        }
+        saveInBackground(toSave)
     }
 
     // MARK: - Timeline edits
@@ -577,6 +657,9 @@ final class AppModel: ObservableObject {
         var stack = undoStacks[id] ?? []
         stack.append(events)
         if stack.count > maxUndoDepth { stack.removeFirst(stack.count - maxUndoDepth) }
+        // Each snapshot is a full copy (~420 bytes a step), so also bound the total
+        // — about 200 MB per recording — or long recordings use over 1 GB.
+        while stack.count > 1, stack.reduce(0, { $0 + $1.count }) > 500_000 { stack.removeFirst() }
         undoStacks[id] = stack
         redoStacks[id] = []   // a fresh edit invalidates the redo branch
     }
@@ -770,17 +853,21 @@ final class AppModel: ObservableObject {
 
     // MARK: - Run counter
 
-    private func notePassCompleted(_ id: UUID) {
-        pendingRunIncrements[id, default: 0] += 1
-        pendingTotalIncrements[id, default: 0] += 1
-        // Live UI bump so both counters tick up as it plays.
+    private func notePassesCompleted(_ id: UUID, _ count: Int) {
+        pendingRunIncrements[id, default: 0] += count
+        pendingTotalIncrements[id, default: 0] += count
+        // Live UI bump so both counters tick up as it plays. Each is assigned once
+        // because every mutation of a @Published value re-renders the UI.
         if let i = summaries.firstIndex(where: { $0.id == id }) {
-            summaries[i].runCount += 1
-            summaries[i].totalRuns += 1
+            var summary = summaries[i]
+            summary.runCount += count
+            summary.totalRuns += count
+            summaries[i] = summary
         }
-        if selectedRecording?.id == id {
-            selectedRecording?.runCount += 1
-            selectedRecording?.totalRuns += 1
+        if var recording = selectedRecording, recording.id == id {
+            recording.runCount += count
+            recording.totalRuns += count
+            selectedRecording = recording
         }
     }
 
@@ -811,13 +898,19 @@ final class AppModel: ObservableObject {
             guard var rec = try? store.load(id: id) else { continue }
             rec.runCount += runDeltas[id] ?? 0
             rec.totalRuns += totalDeltas[id] ?? 0
-            try? store.save(rec, touch: false)   // don't reorder the library
-        }
-        reloadLibrary()
-        // Keep the open recording's counters in sync with the authoritative value.
-        if let sel = selectedRecordingID, let disk = try? store.load(id: sel) {
-            selectedRecording?.runCount = disk.runCount
-            selectedRecording?.totalRuns = disk.totalRuns
+            saveInBackground(rec)   // not touched: don't reorder the library
+            // Show the authoritative counts everywhere.
+            if let i = summaries.firstIndex(where: { $0.id == id }) {
+                var summary = summaries[i]
+                summary.runCount = rec.runCount
+                summary.totalRuns = rec.totalRuns
+                summaries[i] = summary
+            }
+            if var open = selectedRecording, open.id == id {
+                open.runCount = rec.runCount
+                open.totalRuns = rec.totalRuns
+                selectedRecording = open
+            }
         }
     }
 

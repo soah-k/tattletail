@@ -73,10 +73,13 @@ struct ScheduleSheet: View {
                 Button("Cancel") { dismiss() }
                     .buttonStyle(QuietButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Button(isEditing ? "Save" : "Schedule") { save() }
-                    .buttonStyle(WarmButtonStyle())
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(fireDate <= Date())
+                // Re-check each second so the button disables once the time passes.
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Button(isEditing ? "Save" : "Schedule") { save() }
+                        .buttonStyle(WarmButtonStyle())
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(fireDate <= context.date)
+                }
             }
         }
         .padding(Theme.sectionSpacing)

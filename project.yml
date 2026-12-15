@@ -9,14 +9,14 @@ name: Tattletail
 options:
   bundleIdPrefix: com.soahk
   deploymentTarget:
-    macOS: "26.0"
+    macOS: "14.0"
   createIntermediateGroups: true
   groupSortPosition: top
 
 settings:
   base:
-    MARKETING_VERSION: "1.12.1"
-    CURRENT_PROJECT_VERSION: "19"
+    MARKETING_VERSION: "1.12.2"
+    CURRENT_PROJECT_VERSION: "20"
     SWIFT_VERSION: "5.0"
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"

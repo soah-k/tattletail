@@ -25,6 +25,7 @@ final class EventSynthesizer: @unchecked Sendable {
     /// Per-session cache of resolved window frames (keyed by bundleId|title) so a
     /// run of clicks into the same window triggers one AX resolution, not many.
     private var frameCache: [String: CGRect] = [:]
+    private var frameCacheStart = machAbsoluteNow()
 
     init() {
         source = CGEventSource(stateID: .combinedSessionState)
@@ -50,6 +51,8 @@ final class EventSynthesizer: @unchecked Sendable {
             }
             event?.post(tap: .cghidEventTap)
             lastPosition = point
+            // A drag may be moving or resizing a window, so look it up again.
+            if recorded.button != nil { frameCache.removeAll() }
 
         case .mouseDown, .mouseUp:
             guard let n = recorded.button else { return }
@@ -164,6 +167,17 @@ final class EventSynthesizer: @unchecked Sendable {
         }
     }
 
+    /// Reset between passes. A recording can end with a key or button down (e.g.
+    /// the stop hotkey's modifiers); the next pass must not start with it held.
+    /// Windows may also have moved, but a rapid loop shouldn't re-query each pass.
+    func endPass() {
+        releaseHeldState()
+        if machAbsoluteNow() &- frameCacheStart > nanosToMachTime(1_000_000_000) {
+            frameCache.removeAll()
+            frameCacheStart = machAbsoluteNow()
+        }
+    }
+
     /// Release anything still held (called on abort or completion) so the
     /// system is never left mid-drag or with a stuck modifier.
     func releaseHeldState() {
@@ -234,7 +248,9 @@ final class EventSynthesizer: @unchecked Sendable {
             frame = cached
         } else if let resolved = WindowResolver.currentFrame(bundleId: bundleId, title: e.windowTitle) {
             frame = resolved
-            frameCache[key] = resolved
+            // Letting go of a dragged window can snap or tile it somewhere else,
+            // so don't reuse a frame looked up for a release.
+            if e.kind != .mouseUp { frameCache[key] = resolved }
         } else {
             return fallback
         }

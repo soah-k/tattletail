@@ -38,7 +38,7 @@ private struct GeneralSettingsTab: View {
         Form {
             Section {
                 Toggle("Show a screen glow while recording or replaying", isOn: $model.showActivityGlow)
-                SettingNote("A glow around the screen edges — amber while recording, red while replaying — so you always know Tattletail is running. Honors Reduce Motion.")
+                SettingNote("A glow around the screen edges — amber while recording, red while replaying — so you always know Tattletail is running.")
 
                 Toggle("Hide Tattletail while recording", isOn: $model.hideDuringRecording)
                 SettingNote("When you start recording, Tattletail moves out of the way so you can work in other apps, then returns to the front when you stop.")

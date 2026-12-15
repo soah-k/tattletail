@@ -121,10 +121,13 @@ struct ScheduleComposerView: View {
                 Button("Cancel") { dismiss() }
                     .buttonStyle(QuietButtonStyle())
                     .keyboardShortcut(.cancelAction)
-                Button("Schedule") { schedule() }
-                    .buttonStyle(WarmButtonStyle())
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selectedRecordingID == nil || fireDate <= Date())
+                // Re-check each second so the button disables once the time passes.
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Button("Schedule") { schedule() }
+                        .buttonStyle(WarmButtonStyle())
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(selectedRecordingID == nil || fireDate <= context.date)
+                }
             }
 
             upcomingList

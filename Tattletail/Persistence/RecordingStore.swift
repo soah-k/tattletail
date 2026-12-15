@@ -74,21 +74,112 @@ final class RecordingStore: @unchecked Sendable {
     func save(_ recording: Recording, touch: Bool = true) throws {
         var toSave = recording
         if touch { toSave.touch() }
-        let data = try encoder.encode(toSave)
-        let url = fileURL(for: recording.id)
-        try queue.sync {
-            try data.write(to: url, options: .atomic)
-            lockDown(url)
-            try updateIndexLocked { index in
-                index.removeAll { $0.id == toSave.id }
-                index.append(toSave.summary)
-            }
+        try queue.sync { try saveLocked(toSave) }
+    }
+
+    /// Save without making the caller wait: encoding and writing a long recording
+    /// takes long enough to freeze the UI on a slow Mac. Every read and write goes
+    /// through `queue`, so anything after this call sees the saved version. Rapid
+    /// edits to one recording collapse into a single write of the latest. Pass a
+    /// recording already `touch()`ed if this counts as an edit. Call `flush()`
+    /// before quitting.
+    func saveInBackground(_ recording: Recording, onError: @escaping @MainActor (Error) -> Void) {
+        pendingLock.lock()
+        let alreadyQueued = pendingSaves.updateValue(recording, forKey: recording.id) != nil
+        pendingLock.unlock()
+        guard !alreadyQueued else { return }
+        queue.async {
+            self.pendingLock.lock()
+            let latest = self.pendingSaves.removeValue(forKey: recording.id)
+            self.pendingLock.unlock()
+            guard let latest else { return }
+            do { try self.saveLocked(latest) } catch { Task { @MainActor in onError(error) } }
         }
+    }
+    private let pendingLock = NSLock()
+    private var pendingSaves: [UUID: Recording] = [:]
+
+    /// Wait for background writes to land.
+    func flush() { queue.sync {} }
+
+    /// Must be called on `queue`.
+    private func saveLocked(_ recording: Recording) throws {
+        let data = try encoder.encode(recording)
+        let url = fileURL(for: recording.id)
+        // Recreate the folder if it was removed while running, rather than fail.
+        try fileManager.createDirectory(at: recordingsURL, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+        try data.write(to: url, options: .atomic)
+        lockDown(url)
+        try updateIndexLocked { index in
+            index.removeAll { $0.id == recording.id }
+            index.append(recording.summary)
+        }
+        if autosavedID == recording.id { removeAutosaveLocked() }
     }
 
     func load(id: UUID) throws -> Recording {
-        let data = try Data(contentsOf: fileURL(for: id))
-        return try decoder.decode(Recording.self, from: data).migrated()
+        try queue.sync {
+            let data = try Data(contentsOf: fileURL(for: id))
+            return try decoder.decode(Recording.self, from: data).migrated()
+        }
+    }
+
+    // MARK: - Crash recovery
+
+    /// The recording in progress, rewritten every few seconds, so a crash or power
+    /// loss costs seconds instead of the whole session.
+    private var recoveryURL: URL { rootURL.appendingPathComponent("recovery.json") }
+
+    /// The recording in `recovery.json`, if this session wrote it. Once that
+    /// recording is saved or deleted the file is removed, so it can't come back at
+    /// the next launch. Only touched on `queue`.
+    private var autosavedID: UUID?
+
+    /// `completion` gets how long the write took, so the caller can pace itself.
+    func autosave(_ recording: Recording, completion: (@MainActor (TimeInterval) -> Void)? = nil) {
+        queue.async {
+            let start = Date()
+            if let data = try? self.encoder.encode(recording),
+               (try? data.write(to: self.recoveryURL, options: .atomic)) != nil {
+                self.lockDown(self.recoveryURL)
+                self.autosavedID = recording.id
+            }
+            let elapsed = Date().timeIntervalSince(start)
+            if let completion { Task { @MainActor in completion(elapsed) } }
+        }
+    }
+
+    func clearAutosave() { queue.async { self.removeAutosaveLocked() } }
+
+    private func removeAutosaveLocked() {
+        try? fileManager.removeItem(at: recoveryURL)
+        autosavedID = nil
+    }
+
+    /// If the last session ended mid-recording, put what was captured into the
+    /// library and return it. The autosave is only deleted once that has worked.
+    func recoverAutosave() -> Recording? {
+        queue.sync {
+            guard let data = try? Data(contentsOf: recoveryURL),
+                  var recording = try? decoder.decode(Recording.self, from: data) else { return nil }
+            let prefix = "Recovered – "
+            let url = fileURL(for: recording.id)
+            var needsSaving = !fileManager.fileExists(atPath: url.path)
+            // A second copy of the app may have recovered an early part of this
+            // recording while the first was still going. Replace that, but never
+            // a version the user saved.
+            if !needsSaving, let data = try? Data(contentsOf: url),
+               let existing = try? decoder.decode(Recording.self, from: data) {
+                needsSaving = existing.name.hasPrefix(prefix) && existing.events.count < recording.events.count
+            }
+            if needsSaving {
+                recording.name = prefix + recording.name
+                guard (try? saveLocked(recording)) != nil else { return nil }
+            }
+            removeAutosaveLocked()
+            return recording
+        }
     }
 
     func delete(id: UUID) throws {
@@ -97,6 +188,7 @@ final class RecordingStore: @unchecked Sendable {
             if fileManager.fileExists(atPath: url.path) {
                 try fileManager.removeItem(at: url)
             }
+            if autosavedID == id { removeAutosaveLocked() }
             try updateIndexLocked { index in
                 index.removeAll { $0.id == id }
             }

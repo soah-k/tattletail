@@ -40,6 +40,7 @@ struct MenuBarView: View {
                         }
                     }
                 }
+                .disabled(model.isCapturing)   // it would be recorded
             }
 
             Button("Schedule Replay…  \(model.hotKeyDisplay(.scheduleReplay))") {

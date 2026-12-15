@@ -78,12 +78,12 @@ done
 
 echo "==> Compiling arm64…"
 mkdir -p "$BUILD_DIR"
-swiftc -O -parse-as-library -target arm64-apple-macosx26.0 \
+swiftc -O -parse-as-library -target arm64-apple-macosx14.0 \
   ${DEFINES[@]+"${DEFINES[@]}"} \
   -o "$BUILD_DIR/Tattletail-arm64" "${SOURCES[@]}"
 
 echo "==> Compiling x86_64…"
-swiftc -O -parse-as-library -target x86_64-apple-macosx26.0 \
+swiftc -O -parse-as-library -target x86_64-apple-macosx14.0 \
   ${DEFINES[@]+"${DEFINES[@]}"} \
   -o "$BUILD_DIR/Tattletail-x86_64" "${SOURCES[@]}"
 
@@ -110,7 +110,7 @@ sed -e 's/\$(EXECUTABLE_NAME)/Tattletail/' \
     -e 's/\$(PRODUCT_NAME)/Tattletail/' \
     -e "s/\$(MARKETING_VERSION)/$MARKETING_VERSION/" \
     -e "s/\$(CURRENT_PROJECT_VERSION)/$BUILD_NUMBER/" \
-    -e 's/\$(MACOSX_DEPLOYMENT_TARGET)/26.0/' \
+    -e 's/\$(MACOSX_DEPLOYMENT_TARGET)/14.0/' \
     Tattletail/Resources/Info.plist > "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$APP/Contents/Info.plist"
 echo 'APPL????' > "$APP/Contents/PkgInfo"

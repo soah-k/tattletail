@@ -1,14 +1,18 @@
 import AppKit
-import SwiftUI
 
-/// A soft, breathing glow around every screen's edges that signals Tattletail is
-/// actively recording (amber) or replaying (red) — visible from any app or Space
-/// so you always know it's running, even when the main window is hidden.
+/// A static glow along every screen's edges that signals Tattletail is actively
+/// recording (amber) or replaying (red) — visible from any app or Space so you
+/// always know it's running, even when the main window is hidden.
 ///
-/// Each screen gets a borderless, non-activating, click-through `NSPanel` that
-/// floats above other apps on all Spaces. It never becomes key, ignores mouse
-/// events, and draws only the perimeter — so it can't steal focus, block your
-/// input, or interfere with capture or synthesized replay events.
+/// Each screen edge gets its own thin borderless, non-activating, click-through
+/// `NSPanel` that floats above other apps on all Spaces. It never becomes key and
+/// ignores mouse events — so it can't steal focus, block your input, or interfere
+/// with capture or synthesized replay events.
+///
+/// Keep it four thin, unanimated strips: one transparent full-screen panel makes
+/// the window server re-blend the whole display whenever anything beneath it
+/// changes, and blurring/animating it used ~60% of the GPU for the entire
+/// recording. The strips cost effectively nothing.
 @MainActor
 final class GlowOverlayController {
     enum Kind: Equatable {
@@ -17,10 +21,10 @@ final class GlowOverlayController {
 
         /// Vivid, saturated glow colors (brighter than the muted UI accents) so
         /// the activity indicator is unmistakable on any screen content.
-        var color: Color {
+        var color: NSColor {
             switch self {
-            case .recording: return Color(red: 1.0, green: 0.74, blue: 0.10)   // bright amber-yellow
-            case .replaying: return Color(red: 0.97, green: 0.20, blue: 0.16)  // bright red
+            case .recording: return NSColor(srgbRed: 1.0, green: 0.74, blue: 0.10, alpha: 1)   // bright amber-yellow
+            case .replaying: return NSColor(srgbRed: 0.97, green: 0.20, blue: 0.16, alpha: 1)  // bright red
             }
         }
     }
@@ -42,16 +46,21 @@ final class GlowOverlayController {
             stopObservingScreens()
             return
         }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         for screen in NSScreen.screens {
-            panels.append(makePanel(for: screen, color: kind.color, reduceMotion: reduceMotion))
+            for edge in [NSRectEdge.minX, .maxX, .minY, .maxY] {
+                panels.append(makePanel(for: screen, edge: edge, color: kind.color))
+            }
         }
         observeScreens()
     }
 
-    private func makePanel(for screen: NSScreen, color: Color, reduceMotion: Bool) -> NSPanel {
+    private static let glowDepth: CGFloat = 56
+
+    private func makePanel(for screen: NSScreen, edge: NSRectEdge, color: NSColor) -> NSPanel {
+        // Strips overlap at the corners so the two glows blend there.
+        let frame = screen.frame.divided(atDistance: Self.glowDepth, from: CGRectEdge(rectEdge: edge)).slice
         let panel = NSPanel(
-            contentRect: screen.frame,
+            contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -66,13 +75,39 @@ final class GlowOverlayController {
                                     .fullScreenAuxiliary, .ignoresCycle]
         panel.isReleasedWhenClosed = false
 
-        let host = NSHostingView(rootView: ScreenGlowView(color: color, reduceMotion: reduceMotion))
-        host.frame = CGRect(origin: .zero, size: screen.frame.size)
-        host.autoresizingMask = [.width, .height]
-        panel.contentView = host
-        panel.setFrame(screen.frame, display: true)
+        let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+        view.wantsLayer = true
+        view.layer?.addSublayer(Self.glowLayer(bounds: view.bounds, edge: edge, color: color))
+        // Dark hairline, then a crisp opaque line at the very edge, so the signal
+        // stays distinct even over same-colored screen content.
+        for (width, lineColor) in [(5, NSColor.black.withAlphaComponent(0.35)), (3, color)] as [(CGFloat, NSColor)] {
+            let line = CALayer()
+            line.frame = view.bounds.divided(atDistance: width, from: CGRectEdge(rectEdge: edge)).slice
+            line.backgroundColor = lineColor.cgColor
+            view.layer?.addSublayer(line)
+        }
+        panel.contentView = view
+        panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()                   // show without activating
         return panel
+    }
+
+    /// Fades from the screen edge inward.
+    private static func glowLayer(bounds: CGRect, edge: NSRectEdge, color: NSColor) -> CALayer {
+        let outer: CGPoint
+        switch edge {
+        case .minX: outer = CGPoint(x: 0, y: 0.5)
+        case .maxX: outer = CGPoint(x: 1, y: 0.5)
+        case .minY: outer = CGPoint(x: 0.5, y: 0)
+        default: outer = CGPoint(x: 0.5, y: 1)
+        }
+        let layer = CAGradientLayer()
+        layer.frame = bounds
+        layer.startPoint = outer
+        layer.endPoint = CGPoint(x: 1 - outer.x, y: 1 - outer.y)
+        layer.colors = [0.95, 0.85, 0.35, 0.1, 0].map { color.withAlphaComponent($0).cgColor }
+        layer.locations = [0, 0.15, 0.4, 0.7, 1]
+        return layer
     }
 
     private func tearDownPanels() {
@@ -103,53 +138,6 @@ final class GlowOverlayController {
     deinit {
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
-        }
-    }
-}
-
-/// The glow itself: a bright, breathing halo around the screen PLUS a crisp,
-/// always-opaque line flush at the very edge, so recording/replaying is
-/// unmistakable on any screen content.
-/// Kept deliberately flat (no GeometryReader / ignoresSafeArea / nested blurs)
-/// to avoid AttributeGraph layout cycles inside the hosting panel.
-private struct ScreenGlowView: View {
-    let color: Color
-    let reduceMotion: Bool
-    @State private var bright = false
-
-    var body: some View {
-        ZStack {
-            // Wide, soft halo that breathes to draw the eye inward from the edge.
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(color, lineWidth: 26)
-                .blur(radius: 26)
-                .padding(5)
-                .opacity(reduceMotion ? 0.8 : (bright ? 1.0 : 0.55))
-
-            // Solid inner band for body/presence (constant).
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(color, lineWidth: 8)
-                .blur(radius: 2)
-                .padding(4)
-                .opacity(0.95)
-
-            // Dark backing hairline so the crisp colored line below stays
-            // distinct even over same-colored screen content.
-            Rectangle()
-                .strokeBorder(Color.black.opacity(0.35), lineWidth: 5)
-
-            // Crisp solid line at the very edge — always fully opaque, never
-            // breathes, so the activity is always clearly signaled.
-            Rectangle()
-                .strokeBorder(color, lineWidth: 3)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .allowsHitTesting(false)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) {
-                bright = true
-            }
         }
     }
 }

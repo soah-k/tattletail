@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Tattletail
 
@@ -776,5 +777,180 @@ final class RecordingStoreTests: XCTestCase {
             at: tempDir.appendingPathComponent("library.json"))
         let summaries = store.listSummaries()
         XCTAssertEqual(summaries.map(\.name), ["Survivor"])
+    }
+
+    /// The scheduler ticks every second; publishing on an idle tick re-renders
+    /// the entire UI once a second, forever.
+    @MainActor
+    func testIdleSchedulerTickDoesNotPublish() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scheduler = SchedulerService(store: RecordingStore(rootURL: root), playback: PlaybackEngine())
+        scheduler.add(Schedule(recordingID: UUID(), recordingName: "Later", fireDate: Date().addingTimeInterval(3600)))
+        var published = 0
+        let observer = scheduler.objectWillChange.sink { published += 1 }
+        scheduler.tick()
+        XCTAssertEqual(published, 0)
+        XCTAssertEqual(scheduler.schedules.count, 1)
+        observer.cancel()
+    }
+
+    // MARK: - Recording reliability
+
+    private func temporaryStore() -> RecordingStore {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return RecordingStore(rootURL: root)
+    }
+
+    private func waits(_ count: Int, each delay: TimeInterval) -> Recording {
+        Recording(name: "Waits", events: (0..<count).map { _ in .delayStep(delay, offset: 0) })
+    }
+
+    /// Clicking Tattletail's own menu must not be recorded — but an older or
+    /// different click must never be cut with it.
+    func testOwnPressIndexOnlyMatchesTheClickThatJustHitOurUI() {
+        let real = RecordedEvent.mouseButton(down: true, x: 400, y: 300, button: 0, clickCount: 1, offset: 1.0, delay: 0)
+        let icon = RecordedEvent.mouseButton(down: true, x: 900, y: 12, button: 0, clickCount: 1, offset: 5.0, delay: 0)
+        let move = RecordedEvent.mouseMove(x: 900, y: 13, button: nil, offset: 5.1, delay: 0)
+        let inMenuBar: (CGPoint) -> Bool = { $0.y < 50 }
+        func index(_ e: [RecordedEvent], _ now: TimeInterval) -> Int? {
+            EventCaptureEngine.ownPressIndex(in: e, elapsed: now, isOurs: inMenuBar)
+        }
+        XCTAssertEqual(index([real, icon, move], 5.2), 1)
+        XCTAssertNil(index([real, icon, move], 9.0), "too old to be the click that opened the menu")
+        XCTAssertNil(index([real], 1.1), "a genuine click elsewhere")
+        XCTAssertNil(index([], 1.0))
+    }
+
+    func testButtonPairsStayIntactAroundOwnUI() {
+        var pairs = ButtonPairs()
+        // Press in another app, release after Tattletail came forward: keep both.
+        XCTAssertTrue(pairs.admits(down: true, button: 0, ownUI: false))
+        XCTAssertTrue(pairs.admits(down: false, button: 0, ownUI: true))
+        // Press on our UI, release after another app came forward: drop both.
+        XCTAssertFalse(pairs.admits(down: true, button: 0, ownUI: true))
+        XCTAssertFalse(pairs.admits(down: false, button: 0, ownUI: false))
+        // A recorded press that turns out to be ours takes its release with it.
+        XCTAssertTrue(pairs.admits(down: true, button: 1, ownUI: false))
+        pairs.retract(button: 1)
+        XCTAssertFalse(pairs.admits(down: false, button: 1, ownUI: false))
+        // ...and the next normal click is unaffected.
+        XCTAssertTrue(pairs.admits(down: true, button: 1, ownUI: false))
+        XCTAssertTrue(pairs.admits(down: false, button: 1, ownUI: false))
+    }
+
+    func testAutosaveRecoversAnInterruptedRecordingOnce() throws {
+        let store = temporaryStore()
+        let recording = waits(3, each: 0.1)
+        store.autosave(recording)
+        XCTAssertEqual(store.recoverAutosave()?.id, recording.id)
+        XCTAssertEqual(try store.load(id: recording.id).events.count, 3)
+        XCTAssertNil(store.recoverAutosave(), "must not come back at the next launch")
+
+        // Saved normally after the last autosave: no duplicate, no overwrite.
+        var saved = waits(1, each: 0.1)
+        saved.name = "Kept"
+        store.autosave(saved)
+        try store.save(saved)
+        _ = store.recoverAutosave()
+        XCTAssertEqual(try store.load(id: saved.id).name, "Kept")
+
+        store.autosave(waits(1, each: 0.1))
+        store.clearAutosave()
+        XCTAssertNil(store.recoverAutosave())
+    }
+
+    /// A second copy of the app recovers an early part of a live recording; the
+    /// first copy then crashes. The fuller version must win.
+    func testFullerAutosaveReplacesAPartlyRecoveredOne() throws {
+        let store = temporaryStore()
+        var recording = waits(2, each: 0.1)
+        store.autosave(recording)
+        _ = store.recoverAutosave()
+        recording.events = waits(9, each: 0.1).events
+        store.autosave(recording)
+        _ = store.recoverAutosave()
+        XCTAssertEqual(try store.load(id: recording.id).events.count, 9)
+    }
+
+    /// The first save failed, a later one worked, then the user deleted it.
+    @MainActor
+    func testDeletedRecordingDoesNotComeBackFromTheAutosave() throws {
+        let store = temporaryStore()
+        let recording = waits(2, each: 0.1)
+        store.autosave(recording)
+        store.saveInBackground(recording) { XCTFail("\($0)") }
+        try store.delete(id: recording.id)
+        XCTAssertNil(store.recoverAutosave())
+
+        store.autosave(recording)
+        try store.delete(id: recording.id)
+        XCTAssertNil(store.recoverAutosave())
+    }
+
+    @MainActor
+    func testBackgroundSavesKeepTheLatestAndAreSeenByLoads() throws {
+        let store = temporaryStore()
+        var recording = waits(1, each: 0.1)
+        for i in 1...50 {
+            recording.name = "Edit \(i)"
+            store.saveInBackground(recording) { XCTFail("\($0)") }
+        }
+        XCTAssertEqual(try store.load(id: recording.id).name, "Edit 50")
+        XCTAssertEqual(store.listSummaries().map(\.name), ["Edit 50"])
+        store.saveInBackground(recording) { XCTFail("\($0)") }
+        try store.delete(id: recording.id)
+        XCTAssertThrowsError(try store.load(id: recording.id), "a queued save must not undo a delete")
+    }
+
+    @MainActor
+    func testSaveRecreatesARemovedFolder() throws {
+        let store = temporaryStore()
+        try FileManager.default.removeItem(at: store.recordingsURL)
+        try store.save(waits(1, each: 0.1))
+        XCTAssertEqual(store.listSummaries().count, 1)
+    }
+
+    /// Passes are reported in batches; the total must still be exact.
+    @MainActor
+    func testEveryPassIsCountedWhenReportsAreBatched() {
+        let engine = PlaybackEngine()
+        let ended = expectation(description: "ended")
+        var passes = 0, reports = 0
+        engine.onPassesCompleted = { _, count in passes += count; reports += 1 }
+        engine.onPlaybackEnded = { ended.fulfill() }
+        engine.play(waits(1, each: 0.001), options: PlaybackOptions(speed: 1, repeatCount: 60, loops: false))
+        wait(for: [ended], timeout: 20)
+        XCTAssertEqual(passes, 60)
+        XCTAssertLessThan(reports, 30)
+        XCTAssertEqual(engine.phase, .finished)
+    }
+
+    @MainActor
+    func testNoReplayOrScheduleRunsWhileRecording() throws {
+        let store = temporaryStore()
+        let recording = waits(1, each: 0.01)
+        try store.save(recording)
+        let engine = PlaybackEngine()
+        var capturing = true
+        engine.isCapturing = { capturing }
+        engine.play(recording)
+        engine.play(recording, afterSeconds: 5)
+        XCTAssertFalse(engine.isBusy)
+
+        let scheduler = SchedulerService(store: store, playback: engine)
+        try XCTSkipIf(scheduler.isPaused || scheduler.onlyRunWhenIdle, "depends on this Mac's settings")
+        scheduler.add(Schedule(recordingID: recording.id, recordingName: "Due", fireDate: Date().addingTimeInterval(-1)))
+        scheduler.tick()
+        XCTAssertFalse(engine.isBusy)
+        XCTAssertEqual(scheduler.schedules.count, 1, "stays due instead of being lost")
+
+        capturing = false
+        let ended = expectation(description: "ended")
+        engine.onPlaybackEnded = { ended.fulfill() }
+        scheduler.tick()
+        wait(for: [ended], timeout: 10)
+        XCTAssertEqual(engine.phase, .finished)
     }
 }

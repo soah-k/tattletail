@@ -18,9 +18,14 @@ final class PlaybackEngine: ObservableObject {
     @Published private(set) var phase: PlaybackPhase = .idle
     @Published private(set) var progress: Double = 0   // 0...1 within current pass
 
-    /// Called on the main actor each time a full pass finishes (never for an
-    /// aborted pass). Used to increment the recording's run counter.
-    var onPassCompleted: (@MainActor (UUID) -> Void)?
+    /// Called on the main actor with the number of full passes finished since the
+    /// last call (never counting an aborted one). Batched to ~5×/second so a loop
+    /// of a tiny recording can't re-render the whole UI 100×/second. Used to
+    /// increment the recording's run counter.
+    var onPassesCompleted: (@MainActor (UUID, Int) -> Void)?
+    /// Whether a recording is running or about to. Replay refuses to start then —
+    /// its synthetic input would be recorded too.
+    var isCapturing: @MainActor () -> Bool = { false }
     /// Called on the main actor once playback fully ends (finished or aborted).
     var onPlaybackEnded: (@MainActor () -> Void)?
 
@@ -64,7 +69,7 @@ final class PlaybackEngine: ObservableObject {
     /// Play immediately.
     func play(_ recording: Recording, options: PlaybackOptions = .default,
               trigger: PlaybackTrigger = .manual, returnFocusOnEnd: Bool = true) {
-        guard !isBusy else { return }
+        guard !isBusy, !isCapturing() else { return }
         lastRunDidStart = false
         currentTrigger = trigger
         returnsFocusOnEnd = returnFocusOnEnd
@@ -78,6 +83,7 @@ final class PlaybackEngine: ObservableObject {
             play(recording, options: options, trigger: trigger, returnFocusOnEnd: returnFocusOnEnd)
             return
         }
+        guard !isCapturing() else { return }
         lastRunDidStart = false
         currentTrigger = trigger
         returnsFocusOnEnd = returnFocusOnEnd
@@ -164,18 +170,37 @@ final class PlaybackEngine: ObservableObject {
             synthesizer.windowRelativeEnabled = windowRelative
             var pass = 0
             var wasAborted = false
+            var unreportedPasses = 0
+            var lastReport: UInt64 = 0
+            var lastProgressPush: UInt64 = 0
+            let progressInterval = nanosToMachTime(50_000_000)
+            let reportInterval = nanosToMachTime(200_000_000)
+            // DispatchQueue.main (FIFO from this thread), not a detached Task, so
+            // every count lands before the end-of-session flush below.
+            func reportPasses() {
+                let count = unreportedPasses
+                guard count > 0 else { return }
+                unreportedPasses = 0
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated { self?.onPassesCompleted?(recordingID, count) }
+                }
+            }
 
             passLoop: while loops || pass < repeatCount {
                 pass += 1
-                if pass > 1 {
-                    Task { @MainActor [weak self] in
-                        self?.phase = .playing(pass: pass, totalPasses: loops ? nil : repeatCount)
+                if pass > 1, machAbsoluteNow() &- lastReport >= reportInterval {
+                    lastReport = machAbsoluteNow()
+                    reportPasses()
+                    let current = pass
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            self?.phase = .playing(pass: current, totalPasses: loops ? nil : repeatCount)
+                        }
                     }
                 }
 
                 let passStart = machAbsoluteNow()
                 var deadline = machAbsoluteNow()
-                var lastProgressPush: TimeInterval = -1
 
                 for event in events {
                     if abort.isAborted { wasAborted = true; break passLoop }
@@ -238,8 +263,9 @@ final class PlaybackEngine: ObservableObject {
                     }
 
                     // Push progress at most ~20×/second.
-                    if event.offset - lastProgressPush > 0.05 {
-                        lastProgressPush = event.offset
+                    let now = machAbsoluteNow()
+                    if now &- lastProgressPush >= progressInterval {
+                        lastProgressPush = now
                         let p = min(event.offset / totalDuration, 1)
                         Task { @MainActor [weak self] in self?.progress = p }
                     }
@@ -257,15 +283,12 @@ final class PlaybackEngine: ObservableObject {
 
                 // Reached here only if the pass ran to completion (an abort
                 // breaks out of passLoop above), so count this play-through.
-                // Use DispatchQueue.main (FIFO from this thread) rather than a
-                // detached Task so the final pass's increment is guaranteed to
-                // land before the end-of-session flush below.
-                DispatchQueue.main.async { [weak self] in
-                    MainActor.assumeIsolated { self?.onPassCompleted?(recordingID) }
-                }
+                unreportedPasses += 1
+                synthesizer.endPass()
             }
 
             synthesizer.releaseHeldState()
+            reportPasses()
             let aborted = wasAborted
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {

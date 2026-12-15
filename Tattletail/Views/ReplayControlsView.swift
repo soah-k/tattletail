@@ -127,7 +127,7 @@ struct ReplayControlsView: View {
             Label("Replay", systemImage: "play.fill").fixedSize()
         }
         .buttonStyle(WarmButtonStyle(color: Theme.sageButton))
-        .disabled(model.playback.isBusy)
+        .disabled(model.playback.isBusy || model.isCapturing)
     }
 
     private var runInButton: some View {
@@ -135,7 +135,7 @@ struct ReplayControlsView: View {
             Label("Run in…", systemImage: "timer").fixedSize()
         }
         .buttonStyle(QuietButtonStyle())
-        .disabled(model.playback.isBusy)
+        .disabled(model.playback.isBusy || model.isCapturing)
         .popover(isPresented: $showCountdownPopover) { countdownPopover }
     }
 

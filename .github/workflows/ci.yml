@@ -20,7 +20,7 @@ jobs:
   build-and-test:
     name: Build & Test free edition (universal)
     # macos-26 (arm64): every installed Xcode is 26.x with a macOS 26 SDK,
-    # so the default toolchain builds our 26.0 deployment target as-is.
+    # so the default toolchain builds our 14.0 deployment target as-is.
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v6

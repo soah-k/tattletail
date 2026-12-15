@@ -51,7 +51,7 @@ final class SchedulerService: ObservableObject {
         self.onlyRunWhenIdle = UserDefaults.standard.bool(forKey: Self.idleKey)
         schedules = store.loadSchedules()
 
-        // Tick once a second: cheap, and keeps "fires in 00:05" countdowns live.
+        // Tick once a second to fire due schedules. Must not publish when idle.
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
             Task { @MainActor [weak self] in self?.tick() }
         }
@@ -113,7 +113,8 @@ final class SchedulerService: ObservableObject {
 
     // MARK: - Firing
 
-    private func tick() {
+    /// `internal` (not `private`) so tests can drive it without waiting on the timer.
+    func tick() {
         // Paused: nothing fires, advances, or notifies until resumed.
         guard !isPaused else { return }
 
@@ -149,7 +150,8 @@ final class SchedulerService: ObservableObject {
             // Within the grace window but a replay is already running: leave
             // the schedule due so the next tick retries — never destroy a
             // pending fire just because playback was momentarily busy.
-            guard !playback.isBusy else { continue }
+            // Same while recording: the replay would end up in the recording.
+            guard !playback.isBusy, !playback.isCapturing() else { continue }
 
             // Only-when-idle: defer (leave due) while the user is active, so the
             // run waits — up to the grace window — for a lull.
@@ -167,11 +169,13 @@ final class SchedulerService: ObservableObject {
 
         // Prune only completed one-shots — a user-paused schedule is never
         // completed and must survive indefinitely.
-        let before = schedules.count
-        schedules.removeAll { $0.completed }
-        if mutated || schedules.count != before {
-            persist()
+        // Check first: even a no-op `removeAll` on a @Published array publishes,
+        // which would re-render the whole UI on every one-second tick.
+        if schedules.contains(where: \.completed) {
+            schedules.removeAll { $0.completed }
+            mutated = true
         }
+        if mutated { persist() }
         pruneNotified(now: now)
     }
 

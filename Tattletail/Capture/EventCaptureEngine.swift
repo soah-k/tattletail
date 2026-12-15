@@ -14,6 +14,30 @@ enum CaptureError: LocalizedError {
     }
 }
 
+/// Keeps mouse presses and releases paired when some are left out of a recording
+/// because they hit Tattletail's own UI. A lone press would hold the button down
+/// on replay.
+struct ButtonPairs {
+    private var recorded: Set<Int> = []   // press recorded, release still to come
+    private var dropped: Set<Int> = []    // press left out, release still to come
+
+    mutating func admits(down: Bool, button: Int, ownUI: Bool) -> Bool {
+        if down {
+            if ownUI { dropped.insert(button); return false }
+            dropped.remove(button)
+            recorded.insert(button)
+            return true
+        }
+        if dropped.remove(button) != nil { return false }
+        return recorded.remove(button) != nil || !ownUI
+    }
+
+    /// The recorded press was removed after the fact.
+    mutating func retract(button: Int) {
+        if recorded.remove(button) != nil { dropped.insert(button) }
+    }
+}
+
 /// Thread-safe accumulator that translates raw `CGEvent`s into `RecordedEvent`s.
 /// All mutation happens under `lock`; the tap thread calls `ingest`, the main
 /// thread reads `snapshot()` and calls `begin`/`finish`.
@@ -44,6 +68,12 @@ private final class CaptureSession: @unchecked Sendable {
     /// recording doesn't open with phantom modifier noise.
     private var suppressLeadingFlags = false
 
+    /// True while one of Tattletail's own menus is open; nothing is recorded.
+    private var ownMenuOpen = false
+    private var buttons = ButtonPairs()
+    /// The last resolved press. Only touched on `axQueue`.
+    private var lastPress: (button: Int, point: CGPoint, anchor: WindowAnchor?)?
+
     /// Minimum spacing between recorded move samples (bounds file size while
     /// preserving path shape). ~8 ms ≈ 120 samples/second.
     private let minMoveInterval: TimeInterval = 0.008
@@ -64,6 +94,9 @@ private final class CaptureSession: @unchecked Sendable {
         self.ownBundleId = ownBundleId
         suppressLeadingFlags = suppressLeadingModifierNoise
         self.windowRelative = windowRelative
+        // `ownMenuOpen` is left alone: the menu may already be open.
+        buttons = ButtonPairs()
+        axQueue.async { self.lastPress = nil }
         isActive = true
     }
 
@@ -82,6 +115,50 @@ private final class CaptureSession: @unchecked Sendable {
         return (events.count, events.last?.offset ?? 0)
     }
 
+    /// Everything captured so far, for the crash-recovery autosave.
+    func currentEvents() -> [RecordedEvent] {
+        lock.lock(); defer { lock.unlock() }
+        return events
+    }
+
+    // MARK: Keeping Tattletail's own UI out of the recording
+
+    /// One of our menus opened.
+    func ownMenuDidOpen() {
+        lock.lock(); defer { lock.unlock() }
+        ownMenuOpen = true
+        guard let mine = ownBundleId, tracker.current.bundleId != mine else { return }
+        // Opened from the menu bar icon, which doesn't activate the app — so the
+        // click was recorded. Replaying it would open our menu and click in it.
+        dropOwnPressLocked { p in
+            var display = CGDirectDisplayID(), count: UInt32 = 0
+            guard CGGetDisplaysWithPoint(p, 1, &display, &count) == .success, count > 0 else { return false }
+            return p.y - CGDisplayBounds(display).minY < 50
+        }
+    }
+
+    func ownMenuDidClose() {
+        lock.lock(); defer { lock.unlock() }
+        ownMenuOpen = false
+    }
+
+    /// A click landed in one of our windows while another app was still
+    /// frontmost, so its press may have been recorded.
+    func ownWindowClicked(at point: CGPoint) {
+        lock.lock(); defer { lock.unlock() }
+        dropOwnPressLocked { hypot($0.x - point.x, $0.y - point.y) < 3 }
+    }
+
+    private func dropOwnPressLocked(where isOurs: (CGPoint) -> Bool) {
+        guard isActive else { return }
+        let elapsed = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) &- startNanos) / 1_000_000_000
+        guard let i = EventCaptureEngine.ownPressIndex(in: events, elapsed: elapsed, isOurs: isOurs) else { return }
+        let button = events[i].button ?? 0
+        events.removeSubrange(i...)
+        lastEventNanos = events.last.map { startNanos &+ UInt64(max($0.offset, 0) * 1_000_000_000) } ?? 0
+        buttons.retract(button: button)
+    }
+
     func ingest(type: CGEventType, event: CGEvent) {
         let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         lock.lock(); defer { lock.unlock() }
@@ -89,7 +166,12 @@ private final class CaptureSession: @unchecked Sendable {
 
         // Don't record the user interacting with Tattletail's own windows.
         let front = tracker.current
-        if let mine = ownBundleId, front.bundleId == mine { return }
+        let ownUI = ownMenuOpen || (ownBundleId != nil && front.bundleId == ownBundleId)
+        if let (down, button) = Self.buttonChange(type, event) {
+            guard buttons.admits(down: down, button: button, ownUI: ownUI) else { return }
+        } else if ownUI {
+            return
+        }
 
         // Swallow the modifier releases from a start-recording hotkey chord.
         if suppressLeadingFlags {
@@ -117,7 +199,7 @@ private final class CaptureSession: @unchecked Sendable {
         guard var built = translate(type: type, event: event) else { return }
 
         // Insert an activation step whenever focus moved to a different app.
-        if let fb = front.bundleId, fb != lastFrontBundleId {
+        if !ownUI, let fb = front.bundleId, fb != lastFrontBundleId {
             let ta = makeTimingLocked(now: now)
             events.append(.appActivate(
                 bundleId: fb, appPath: front.path, appName: front.name,
@@ -144,14 +226,43 @@ private final class CaptureSession: @unchecked Sendable {
             if shouldAnchor {
                 let id = built.id
                 let point = event.location
+                let press = Self.buttonChange(type, event)
                 let group = anchorGroup
                 group.enter()
                 axQueue.async { [weak self] in
                     defer { group.leave() }
-                    let anchor = WindowResolver.anchor(at: point)
-                    self?.applyAnchor(anchor, to: id)
+                    guard let self else { return }
+                    self.applyAnchor(self.resolveAnchor(at: point, press: press), to: id)
                 }
             }
+        }
+    }
+
+    /// Runs on `axQueue`. A release that ends a plain click reuses its press's
+    /// window: by the time it's looked up, the click may have closed that window,
+    /// and the two halves would replay at different places.
+    private func resolveAnchor(at point: CGPoint, press: (down: Bool, button: Int)?) -> WindowAnchor? {
+        if let press, !press.down, let last = lastPress, last.button == press.button,
+           hypot(point.x - last.point.x, point.y - last.point.y) < 4 {
+            var anchor = last.anchor
+            anchor?.offsetX += point.x - last.point.x
+            anchor?.offsetY += point.y - last.point.y
+            return anchor
+        }
+        let anchor = WindowResolver.anchor(at: point)
+        if let press, press.down { lastPress = (press.button, point, anchor) }
+        return anchor
+    }
+
+    private static func buttonChange(_ type: CGEventType, _ event: CGEvent) -> (down: Bool, button: Int)? {
+        switch type {
+        case .leftMouseDown: return (true, 0)
+        case .leftMouseUp: return (false, 0)
+        case .rightMouseDown: return (true, 1)
+        case .rightMouseUp: return (false, 1)
+        case .otherMouseDown: return (true, Int(event.getIntegerValueField(.mouseEventButtonNumber)))
+        case .otherMouseUp: return (false, Int(event.getIntegerValueField(.mouseEventButtonNumber)))
+        default: return nil
         }
     }
 
@@ -267,6 +378,23 @@ final class EventCaptureEngine: ObservableObject {
     private lazy var session = CaptureSession(tracker: tracker)
     private var tap: EventTap?
     private var uiTimer: Timer?
+    private var ownClickMonitor: Any?
+
+    /// A snapshot of the recording in progress, for the crash-recovery autosave.
+    var eventsSoFar: [RecordedEvent] { session.currentEvents() }
+
+    /// Lives as long as the app. Tells the session when the user is using
+    /// Tattletail itself, so stopping a recording from our menu or window never
+    /// ends up in the recording. Menus are watched all the time because one can
+    /// already be open when recording starts.
+    init() {
+        let session = self.session
+        for (name, opened) in [(NSMenu.didBeginTrackingNotification, true), (NSMenu.didEndTrackingNotification, false)] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+                if opened { session.ownMenuDidOpen() } else { session.ownMenuDidClose() }
+            }
+        }
+    }
 
     /// - Parameter viaHotkey: when true, the leading modifier-release noise from
     ///   the start-recording chord is suppressed so it never enters the timeline.
@@ -286,6 +414,7 @@ final class EventCaptureEngine: ObservableObject {
             throw CaptureError.tapCreationFailed
         }
         self.tap = tap
+        watchOwnClicks()
         isRecording = true
         liveEventCount = 0
         liveDuration = 0
@@ -305,6 +434,8 @@ final class EventCaptureEngine: ObservableObject {
         tap?.stop()
         tap = nil
         tracker.stop()
+        if let ownClickMonitor { NSEvent.removeMonitor(ownClickMonitor) }
+        ownClickMonitor = nil
         var events = session.finish()
         if let chordKey = strippingChordKeyCode {
             events = Self.strippingTrailingChord(from: events, keyCode: chordKey)
@@ -314,6 +445,16 @@ final class EventCaptureEngine: ObservableObject {
         liveEventCount = events.count
         liveDuration = events.last?.offset ?? 0
         return events
+    }
+
+    /// Index of the press to cut from: the latest one, and only if it just
+    /// happened and is where our UI was clicked — never an earlier, genuine click.
+    nonisolated static func ownPressIndex(in events: [RecordedEvent], elapsed: TimeInterval,
+                              isOurs: (CGPoint) -> Bool) -> Int? {
+        guard let i = events.lastIndex(where: { $0.kind == .mouseDown }),
+              elapsed - events[i].offset < 0.5,
+              let x = events[i].x, let y = events[i].y, isOurs(CGPoint(x: x, y: y)) else { return nil }
+        return i
     }
 
     /// Removes the trailing hotkey chord from a timeline: walking back from the
@@ -338,6 +479,16 @@ final class EventCaptureEngine: ObservableObject {
             removed += 1
         }
         return result
+    }
+
+    private func watchOwnClicks() {
+        let session = self.session
+        ownClickMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { event in
+            if let point = event.cgEvent?.location { session.ownWindowClicked(at: point) }
+            return event
+        }
     }
 
     // MARK: - UI polling

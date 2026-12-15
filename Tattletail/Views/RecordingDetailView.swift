@@ -17,6 +17,9 @@ struct RecordingDetailView: View {
             // Precomputed in the model and refreshed only when events change, so
             // scrolling/selecting a large recording doesn't rebuild the grouping.
             let items = model.selectedTimelineItems
+            // Scans the whole timeline, so work it out once here — doing it per
+            // row made every click O(rows²).
+            let groupAction: (() -> Void)? = canGroupSelection(items) ? { groupSelection(items) } : nil
 
             List(selection: $selection) {
                 Section {
@@ -45,7 +48,10 @@ struct RecordingDetailView: View {
                             .listRowBackground(Color.clear)
                     }
                     ForEach(items) { item in
-                        row(for: item, items: items)
+                        // The VStack gives every element exactly one view, so List
+                        // can build rows lazily. A bare if/else here makes it
+                        // evaluate every row up front on every update.
+                        VStack(spacing: 0) { row(for: item, items: items, groupAction: groupAction) }
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                             .listRowInsets(EdgeInsets(top: 2, leading: 20, bottom: 2, trailing: 20))
@@ -99,10 +105,9 @@ struct RecordingDetailView: View {
     // MARK: - Timeline rows
 
     @ViewBuilder
-    private func row(for item: TimelineItem, items: [TimelineItem]) -> some View {
+    private func row(for item: TimelineItem, items: [TimelineItem], groupAction: (() -> Void)?) -> some View {
         let isSelected = selection.contains(item.id)
         let count = selection.count
-        let groupAction: (() -> Void)? = canGroupSelection(items) ? { groupSelection(items) } : nil
         if item.isBlock {
             TimelineBlockRow(
                 item: item, expanded: $expandedBlocks,
@@ -228,6 +233,9 @@ struct RecordingDetailView: View {
                 .onSubmit { commitRename(recording) }
                 .onAppear { nameDraft = recording.name }
                 .onChange(of: recording.id) { nameDraft = recording.name }
+                // Renamed elsewhere (the sidebar): a stale draft would otherwise
+                // be committed on disappear and undo that rename.
+                .onChange(of: recording.name) { _, name in nameDraft = name }
                 .onDisappear { commitRename(recording) }
             HStack(spacing: 10) {
                 Text(recording.createdAt, style: .date)

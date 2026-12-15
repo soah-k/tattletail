@@ -41,7 +41,7 @@ features (see below).
 
 ## Requirements
 
-macOS 26 or later. Tattletail needs two permissions to do its job —
+macOS 14 or later. Tattletail needs two permissions to do its job —
 **Accessibility** (to replay) and **Input Monitoring** (to record). It asks
 nicely on first launch and never phones home; recordings live only in
 `~/Library/Application Support/Tattletail/`.
